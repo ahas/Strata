@@ -441,6 +441,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             { bool mf = false; const MmPrompt none; mm_table_for(E, false, none, mm_dirty, err, mf); if (mf) { proto("ERR image: %s", err.c_str()); return 1; } }
             std::vector<int> ids;
             const bool ok = E.slot_restore(0, cfg.slot_sig, path, ids, r, err);
+            ckpts.clear();   // the prompt-end checkpoints belong to the conversation that was there: a later fallback must not put their recurrent state over the restored K/V
             // the drafters held the conversation that was there: they start over (MTP from the resumed position, DFlash2 with its suffix index rebuilt)
             if (spec) spec->reset();
             if (df2_dev) df2_dev->reset(E.stream());
