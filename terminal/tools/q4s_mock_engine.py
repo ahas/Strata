@@ -9,11 +9,14 @@ line in --record FILE and replays the token ids of --script FILE (a JSON list of
 
 The stdout lines are the engine's: INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite ..., READY <ctx> stop, [RESUME n], PP, T, STAT, DONE (11 fields), ERR (the engine stays up).
 Environment: Q4S_MOCK_END_IDS ("248046,248044"), Q4S_MOCK_STAT, and for the flags serve does not pass the real engine: Q4S_MOCK_SCRIPT, Q4S_MOCK_RECORD, Q4S_MOCK_DELAY, Q4S_MOCK_ERR_ID.
+Q4S_MOCK_SLOT_FILES=1: INFO says slot_files=1 and the engine takes `SAVE <path>` / `RESTORE <path>` as the real one does (the fed tokens to a file with the header serve reads, `SAVED` / `RESTORED`
+or `SERR <kind> 0 <reason>`); every such line is recorded in <--record FILE>.slots.  Q4S_MOCK_REFUSE_RESTORE=1 answers every RESTORE with `SERR invalid`.
 """
 from __future__ import annotations
 
 import json
 import os
+import struct
 import sys
 import threading
 import time
@@ -34,6 +37,22 @@ END_IDS = tuple(int(x) for x in (os.environ.get("Q4S_MOCK_END_IDS") or "248046,2
 def say(line: str) -> None:
     sys.stdout.write(line + "\n")
     sys.stdout.flush()
+
+
+SLOT_SIG = b"q4slot model=mock"
+
+
+def slot_file(ids) -> bytes:
+    """The header strata-q4-lite writes (serve.StrataEngine.slot_file_ids reads it) and a stand-in for the state."""
+    return b"Q4SLOT01" + struct.pack("<II", 1, len(SLOT_SIG)) + SLOT_SIG + struct.pack("<i", len(ids)) + struct.pack(f"<{len(ids)}i", *ids) + b"state"
+
+
+def read_slot_file(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    sig_len = struct.unpack_from("<I", data, 12)[0]
+    n = struct.unpack_from("<i", data, 16 + sig_len)[0]
+    return list(struct.unpack_from(f"<{n}i", data, 20 + sig_len)), len(data)
 
 
 def parse_args(argv):
@@ -88,13 +107,20 @@ def main(argv=None) -> int:
     record = open(opts["--record"], "a", encoding="utf-8") if "--record" in opts else None
     base = os.path.basename(str(opts.get("--model") or opts.get("--native") or "mock.strata"))
     asked_slots = int(opts.get("--parallel") or opts.get("--batch") or opts.get("--slots") or 1)
+    slot_files = os.environ.get("Q4S_MOCK_SLOT_FILES") == "1"
+    ckpt_on = os.environ.get("STRATA_Q4_PROMPT_CKPT", "").lower() not in ("", "0", "false", "off", "no")      # the real engine's prompt-end checkpoint pool (4 slots)
+    ckpt_slots = 0                                                                                    # the pool's size: STRATA_Q4_PROMPT_CKPT_SLOTS when 1 to 8, else 4 (off: 0)
+    if ckpt_on:
+        ckpt_slots = int(os.environ["STRATA_Q4_PROMPT_CKPT_SLOTS"]) if os.environ.get("STRATA_Q4_PROMPT_CKPT_SLOTS", "").isdigit() and 1 <= int(os.environ["STRATA_Q4_PROMPT_CKPT_SLOTS"]) <= 8 else 4
+    ckpts: list[list[int]] = []                                                                       # each the whole prompt it was made at: its position is its length
+    slots_record = open(opts["--record"] + ".slots", "a", encoding="utf-8") if slot_files and "--record" in opts else None
     # Q4-CORE's continuous batching: batch_slots=K (K <= N) in the INFO line; Loop on is ONE slot (absent when 1); Q4S_MOCK_SLOTS=K pretends the card holds only K
     slots = 1 if (opts.get("--loop-adapter") or opts.get("--loop-file")) else min(asked_slots, int(os.environ.get("Q4S_MOCK_SLOTS") or asked_slots))
     loop_file = opts.get("--loop-adapter") or opts.get("--loop-file")                      # Q4S_MOCK_OLD=1: an engine from before the Loop (it rejects the flag's keys)
     loop_passes = int(opts.get("--loop-passes") or opts.get("--loop") or 2) if loop_file and not os.environ.get("Q4S_MOCK_OLD") else 0
     say(f"INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model={base} layers=40 vocab=248320 chunk={chunk} session_reuse=1 tier=A vram_ranks=256 host_ranks=0 "
         f"spec=off images=0 loop={1 if loop_passes else 0}" + (f" loop_passes={loop_passes}" if loop_passes else "") + " vram_experts=10240 host_experts=0 embed_host=0"
-        + (f" batch_slots={slots}" if slots > 1 else ""))
+        + (f" batch_slots={slots}" if slots > 1 else "") + (" slot_files=1" if slot_files else ""))
     say(f"READY {ctx} stop")
     stop = threading.Event()
     lines: list[str] = []
@@ -125,6 +151,29 @@ def main(argv=None) -> int:
             line = lines.pop(0)
         if line.startswith("QUIT"):
             return 0
+        if slot_files and line.startswith(("SAVE ", "RESTORE ")):
+            verb, path = line.rstrip("\n").split(" ", 1)
+            if slots_record:
+                slots_record.write(f"{verb} {os.path.basename(path)}\n")
+                slots_record.flush()
+            fed = max(0, len(previous) - 1) if made_last else len(previous)
+            if verb == "SAVE":
+                if not fed:
+                    say("SERR invalid 0 no conversation is held")
+                    continue
+                with open(path, "wb") as f:
+                    f.write(slot_file(previous[:fed]))
+                say(f"SAVED {fed} {os.path.getsize(path)} 1.0")
+            elif os.environ.get("Q4S_MOCK_REFUSE_RESTORE") == "1":
+                previous, made_last = [], False
+                ckpts.clear()
+                say("SERR invalid 0 the file is not this engine's")
+            else:
+                previous, size = read_slot_file(path)
+                made_last = False
+                ckpts.clear()                                                                       # a restore puts the conversation of the file there: the checkpoints belonged to the one before
+                say(f"RESTORED {len(previous)} {size} 1.0")
+            continue
         if not line.startswith("GEN "):
             say(f"ERR expected: GEN <max_new> [key=value ...] <ids>, got {line.split(' ', 1)[0].strip()}")
             continue
@@ -160,6 +209,12 @@ def main(argv=None) -> int:
         # extends that exactly continues from there, anything else is read from the start (the recurrent state cannot be rewound)
         fed = max(0, len(previous) - 1) if made_last else len(previous)
         reused = fed if 0 < fed < len(ids) and ids[:fed] == previous[:fed] else 0
+        if not reused and ckpt_on:                                                                  # else the longest checkpoint the prompt continues (a strict prefix of it); the longer ones go
+            reused = max((len(c) for c in ckpts if len(c) < len(ids) and ids[:len(c)] == c), default=0)
+            ckpts[:] = [c for c in ckpts if len(c) <= reused] if reused else []                     # no checkpoint to resume from: the engine reads from its start and empties the pool
+        if ckpt_on and len(ids) >= 64:                                                              # the prompt's own end, as the engine saves it after reading the prompt
+            ckpts[:] = [c for c in ckpts if len(c) < len(ids)] + [list(ids)]
+            del ckpts[:-ckpt_slots]
         previous = list(ids)
         if reused:
             say(f"RESUME {reused}")
