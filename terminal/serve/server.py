@@ -124,6 +124,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     listen_problem,
     reasoning_repeat_coverage,
     rttime_limit_note,
+    tool_loop_recovery_prompt,
     write_temporary,
 )
 # Strix Halo Q4 opt-in (STRATA_HALO_Q4=1): enable BCO joint multi-slot prefill when STRATA_COALESCE_PREFILL is unset.
@@ -4964,6 +4965,7 @@ class Service:
         self.vision_no_shrink_said = False
         self.last_image_at = 0.0                         # when an image turn last ended (the elastic encoder's idle)
         self.reasoning_loop_recovery = False
+        self.tool_loop_recovery = False
         self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
@@ -6603,6 +6605,11 @@ class Service:
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
         fetched = self._note_unreadable_tool_images(messages, cancel)
+        if getattr(self, "tool_loop_recovery", False):
+            hint = tool_loop_recovery_prompt(messages)
+            if hint:
+                messages = [*messages, {"role": "user", "content": hint}]
+                print(f"[strata] repeated tool call: {hint}", flush=True)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if getattr(self, "family", None) == "qwen4" and not images_of(messages):
             ids = self._q4s_resume_ids(ids, kwargs, tools=with_history_tools(tools, req))
@@ -11047,6 +11054,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\", \"recover\" or \"close\", "
                          f"not {recovery!r}")
     svc.reasoning_loop_recovery = recovery
+    tool_loop = cfg.get("tool_loop_recovery", False)
+    if not isinstance(tool_loop, bool):
+        raise SystemExit(f'[strata] config "tool_loop_recovery" must be true or false, not {tool_loop!r}')
+    svc.tool_loop_recovery = tool_loop
     svc.gpu_index = monitored_gpu(gpu_list(cfg), env if a.engine == "strata" else None, cfg.get("backend"))   # the card the engine runs on (#51, #4640)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
     if a.engine == "strata" and groups:                 # replicas: every card of every group

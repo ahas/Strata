@@ -3,6 +3,7 @@ so every caller and test still reaches them as `serve.server.<name>`."""
 from __future__ import annotations
 
 import collections
+import json
 import os
 import re
 import sys
@@ -160,6 +161,73 @@ LOOP_TAIL_CHARS = 2048           # chars at the end of the reasoning also checke
 
 
 LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads as a fully repeated window
+
+
+TOOL_LOOP_WINDOW = 8             # recent tool call/result exchanges compared with the last one
+
+
+def _message_has_image(message):
+    content = message.get("content")
+    return isinstance(content, list) and any(
+        isinstance(part, dict) and part.get("type") == "image" for part in content)
+
+
+def _tool_args_key(raw):
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return raw
+    try:
+        return json.dumps(raw, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return str(raw)
+
+
+def _tool_result_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(part.get("text", "") for part in content
+                       if isinstance(part, dict) and part.get("type") == "text")
+    return "" if content is None else str(content)
+
+
+def tool_loop_recovery_prompt(messages):
+    """A steering hint when the conversation ends in a tool call/result exchange that already happened recently.
+
+    Each completed exchange is signed by (tool name, normalised arguments, result text); the last exchange is a
+    repeat when its signature matches one of the last TOOL_LOOP_WINDOW exchanges before it.  A changed result or a
+    novel last call is not a repeat.  Exchanges with an image are skipped.  Returns the hint text or None."""
+    exchanges = []
+    i = 0
+    while i < len(messages):
+        message = messages[i]
+        calls = message.get("tool_calls") if isinstance(message, dict) else None
+        if message.get("role") != "assistant" or not isinstance(calls, list) or not calls:
+            i += 1
+            continue
+        j = i + 1
+        while j < len(messages) and messages[j].get("role") == "tool":
+            j += 1
+        results = messages[i + 1:j]
+        if results and not _message_has_image(message) and not any(_message_has_image(r) for r in results):
+            for call, result in zip(calls, results):
+                fn = call.get("function") if isinstance(call, dict) else None
+                fn = fn if isinstance(fn, dict) else {}
+                name = fn.get("name") if isinstance(fn.get("name"), str) else ""
+                signature = (name, _tool_args_key(fn.get("arguments")), _tool_result_text(result.get("content")))
+                exchanges.append((signature, j))
+        i = j if j > i + 1 else i + 1
+    if not exchanges or exchanges[-1][1] != len(messages):
+        return None
+    last = exchanges[-1][0]
+    recent = [signature for signature, _ in exchanges[-(TOOL_LOOP_WINDOW + 1):-1]]
+    if last not in recent:
+        return None
+    name = last[0] or "this tool"
+    return (f"You already called {name} with the same arguments and got the same result. Do not repeat this tool call; "
+            f"continue with a different tool call or give your final answer.")
 
 
 def reasoning_repeat_coverage(text):
