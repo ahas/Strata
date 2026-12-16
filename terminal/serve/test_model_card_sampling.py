@@ -78,6 +78,17 @@ class ModelCardSampling(unittest.TestCase):
         self.assertEqual(model_card_sampling(None, True), {})
         self.assertEqual(model_card_sampling("unknown", False), {})
 
+    def test_qwen4_q4_lite_thinking_carries_the_presence_penalty(self):
+        # qwen4exp_q4_lite: presence_penalty 1.5 in both thinking states (the thinking-loop fix); a greedy request drops it
+        self.assertEqual(model_card_sampling("qwen4exp_q4_lite", True),
+                         {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5})
+        self.assertEqual(model_card_sampling("qwen4exp_q4_lite", False),
+                         {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5})
+        self.assertEqual(model_card_sampling("qwen4exp_q4_lite", True, greedy=True),
+                         {"temperature": 1.0, "top_p": 0.95, "top_k": 20})
+        self.assertEqual(model_card_sampling("qwen4exp_q4_lite", False, greedy=True),
+                         {"temperature": 0.7, "top_p": 0.8, "top_k": 20})
+
     def test_thinking_default(self):
         k = self.keys()
         self.assertIn("temperature=1.0", k)

@@ -1,7 +1,7 @@
 """CPU-only regression for opt-in reasoning recovery: python -m unittest serve.test_reasoning_loop_recovery."""
 import threading
 import unittest
-from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT,
+from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT, REASONING_WRAP_UP,
                           reasoning_repeat_coverage, focused_recovery_prompt)
 
 
@@ -133,6 +133,35 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(events[-1][1]['finish'], 'length')
         self.assertLess(events[-1][1]['completion_tokens'], 5000)
         self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
+
+    def test_close_mode_wraps_up_and_lets_the_model_call_a_tool(self):
+        call = "<tool_call>\n<function=write>\n<parameter=path>\nfile.txt\n</parameter>\n</function>\n</tool_call>"
+        engine = RecordingEngine(self.tok, [self.loop, call])
+        service = Service(engine, self.tok, None)
+        service.answer_room = False      # these cases test the loop guards at the cap itself
+        service.reasoning_loop_recovery = "close"
+        tools = [{"name": "write", "parameters": {"properties": {"path": {"type": "string"}}}}]
+        events = list(service.run(self.ids, True, tools, 40000, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 2)                   # the loop was closed: a second pass answers
+        self.assertEqual([e.call.name for kind, e in events if kind == "event" and e.kind == "tool_call"], ["write"])
+        self.assertEqual(events[-1][1]["reasoning_recoveries"], 0)
+        self.assertEqual(events[-1][1]["finish"], "stop")
+        second = engine.calls[1][0]                              # the second pass's prompt
+        self.assertEqual(second[:len(self.ids)], list(self.ids))
+        generated = self.tok.encode(self.loop, parse_special=True)
+        wrap = self.tok.encode(REASONING_WRAP_UP, parse_special=True)
+        self.assertEqual(second[-len(wrap):], wrap)              # the wrap-up closes the thinking
+        kept = second[len(self.ids):-len(wrap)]
+        self.assertEqual(kept, generated[:len(kept)])            # the loop the engine already holds
+
+    def test_close_mode_leaves_a_non_thinking_request_alone(self):
+        engine = RecordingEngine(self.tok, [self.loop])
+        service = Service(engine, self.tok, None)
+        service.answer_room = False      # these cases test the loop guards at the cap itself
+        service.reasoning_loop_recovery = "close"
+        events = list(service.run(self.ids, False, [], 40000, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 1)                   # no loop guard, no second pass
+        self.assertEqual(events[-1][1]["reasoning_recoveries"], 0)
 
     def test_disabled_is_one_pass(self):
         engine, events = self.run_case(False)

@@ -128,10 +128,10 @@ class ServiceHooks(Qwen4Family):
     def test_the_model_card_sampling_follows_the_thinking_state(self):
         thinking = http_api.model_card_sampling("qwen4exp_q4_lite", True)
         instruct = http_api.model_card_sampling("qwen4exp_q4_lite", False)
-        self.assertEqual(thinking, {"temperature": 1.0, "top_p": 0.95, "top_k": 20})
+        self.assertEqual(thinking, {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5})
         self.assertEqual(instruct, {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5})
         for key, value in D.SAMPLING_THINKING.items():
-            if key in thinking:
+            if key in thinking and key != "presence_penalty":   # the dialect's 0.0 is "off"; the card sets 1.5 for thinking too
                 self.assertEqual(thinking[key], value)
         for key, value in D.SAMPLING_NON_THINKING.items():
             if key in instruct:
